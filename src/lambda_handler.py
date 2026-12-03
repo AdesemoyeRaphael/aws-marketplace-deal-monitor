@@ -1,9 +1,14 @@
 import requests
 import boto3
+from boto3.dynamodb.conditions import Key
 from twilio.rest import  Client
 import os
 from datetime import datetime, date
 import logging
+
+AWS_REGION = os.environ.get("AWS_REGION", "eu-north-1")
+MAX_RECORDS = 100000
+REQUEST_TIMEOUT = 30
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -14,7 +19,7 @@ def lambda_handler(event: any, context: any):
     AWS Lambda handler function to fetch deals, check for new ones, and send notifications.
     """
     try:
-        dynamodb = boto3.resource("dynamodb", region_name="eu-north-1")
+        dynamodb = boto3.resource("dynamodb", region_name=AWS_REGION)
         table_name = os.environ["TABLE_NAME"]
         table = dynamodb.Table(table_name)
 
@@ -24,7 +29,7 @@ def lambda_handler(event: any, context: any):
         check_latest_deal(table, data)
     except Exception as e:
         logger.error(f"Error: {str(e)}")
-        send_whatsapp_notiication("The code is having an error please contact the developer to check it out! Thanks!")
+        send_whatsapp_notification("The code is having an error please contact the developer to check it out! Thanks!")
 
 
 def get_deals(site_url: str, page_size: int, first_time_request: bool):
@@ -62,14 +67,15 @@ def get_deals(site_url: str, page_size: int, first_time_request: bool):
                 "filter": None
             }
 
-            response = requests.post(url=site_url, headers=headers, json=body)
+            response = requests.post(url=site_url, headers=headers, json=body, timeout=REQUEST_TIMEOUT)
+            response.raise_for_status()
             response_details = response.json()
             deals = response_details["data"]
             if deals != []:
                 logger.info("Getting deals")
                 for deal in deals:
                     deal_id = deal["id"]
-                    deal_id_list.append(deal_id)
+                    deal_id_list.append(str(deal_id))
                     deal_name = deal.get("name", None)
                     deal_name_list.append(deal_name)
                     deal_date = str(date.today())
@@ -88,7 +94,8 @@ def get_deals(site_url: str, page_size: int, first_time_request: bool):
             "filter": None
         }
 
-        response = requests.post(url=site_url, headers=headers, json=body)
+        response = requests.post(url=site_url, headers=headers, json=body, timeout=REQUEST_TIMEOUT)
+        response.raise_for_status()
         response_details = response.json()
         deals = response_details["data"]
         logger.info("Getting data")
@@ -115,7 +122,7 @@ def get_table_item_count(table_name):
     """
      Retrieve number of data in the database.
     """
-    dynamodb = boto3.client("dynamodb", region_name="eu-north-1")
+    dynamodb = boto3.client("dynamodb", region_name=AWS_REGION)
     response = dynamodb.describe_table(TableName=table_name)
     return response["Table"]["ItemCount"]
 
@@ -125,7 +132,7 @@ def get_data_from_database(table, deal_id):
      Retrieve all data from the DynamoDB table.
     """
     response = table.query(
-        KeyConditionExpression=boto3.dynamodb.conditions.Key('id').eq(deal_id)
+        KeyConditionExpression=Key('id').eq(deal_id)
     )
     return response.get('Items', [])
 
@@ -167,7 +174,7 @@ def delete_data_from_database(table, no_of_row):
             break
 
     items.sort(key=lambda x: datetime.strptime(x.get("saved_date", "2025-02-25"), "%Y-%m-%d"))
-    excess = no_of_row - 100000
+    excess = no_of_row - MAX_RECORDS
     old_items = items[:excess]
 
     logger.info(f"Deleting {excess} old records...")
@@ -179,7 +186,7 @@ def delete_data_from_database(table, no_of_row):
     logger.info("Old data cleanup completed successfully.")
 
 
-def send_whatsapp_notiication(message):
+def send_whatsapp_notification(message):
     """
     Send a WhatsApp notification via Twilio when a new deal is found.
     """
@@ -188,13 +195,25 @@ def send_whatsapp_notiication(message):
 
     sid = os.environ["ACCOUNT_SID"]
     auth_token = os.environ["AUTH_TOKEN"]
-    reciever_number = os.environ["RECIEVER_NUMBER"]
+    receiver_number = os.environ["RECEIVER_NUMBER"]
     sender_number = os.environ["SENDER_NUMBER"]
 
     client = Client(sid, auth_token)
-    client.messages.create(to=reciever_number, from_=sender_number, body=message)
+    client.messages.create(to=receiver_number, from_=sender_number, body=message)
     logger.info("Message sent")
         
+
+def build_deal_message(new_deals, max_listed=10):
+    """
+    Build the WhatsApp alert text, listing up to max_listed deal names.
+    """
+    lines = [f"{len(new_deals)} new deal(s) on The Merchant Marketplace:"]
+    for deal in new_deals[:max_listed]:
+        lines.append(f"- {deal.get('name') or deal['id']}")
+    if len(new_deals) > max_listed:
+        lines.append(f"...and {len(new_deals) - max_listed} more")
+    return "\n".join(lines)
+
 
 def check_latest_deal(table, data):
     """
@@ -219,13 +238,13 @@ def check_latest_deal(table, data):
             })
 
     if new_deal_bool:
-        send_whatsapp_notiication("New deal has appeared")
+        send_whatsapp_notification(build_deal_message(new_deal))
         save_data_into_database(table, new_deal)
     else:
         logger.info("no new deal found")
     
-    total_items = get_table_item_count("merchant-market-place-monitor")
-    
-    if total_items > 100000:
+    total_items = get_table_item_count(table.name)
+
+    if total_items > MAX_RECORDS:
         no_rows = total_items
         delete_data_from_database(table, no_rows)
