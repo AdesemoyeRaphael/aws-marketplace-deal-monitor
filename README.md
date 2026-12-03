@@ -1,50 +1,82 @@
-# [The Merchant Marketplace](https://merchantmarketplace.com/marketplace) Deal Monitor (Lambda Function)
+# Merchant Marketplace Deal Monitor (AWS Lambda)
 
-A serverless AWS Lambda function that monitors new deals on [The Merchant Marketplace](https://merchantmarketplace.com/marketplace) and sends real-time WhatsApp notifications using Twilio. It stores and checks previously seen deals in DynamoDB to avoid duplicates and automatically cleans up old records.
+A serverless monitor that checks [The Merchant Marketplace](https://merchantmarketplace.com/marketplace) on a schedule. When new funding deals appear, it sends a WhatsApp alert, so you hear about each deal within the hour instead of having to check the site by hand.
 
----
-
-## ✅ Features
-
-- Fetches latest deals from the Merchant Marketplace API
-- Detects and stores only new deals using DynamoDB
-- Sends WhatsApp notifications via Twilio when new deals appear
-- Automatically deletes old records if database size exceeds 100,000
+**Stack:** Python · AWS Lambda · DynamoDB · CloudWatch Events · Twilio WhatsApp API
 
 ---
 
-## ⚙️ Environment Variables
+## How it works
 
-Make sure the following environment variables are set in your Lambda configuration:
+```mermaid
+flowchart LR
+    A[CloudWatch Events<br/>hourly schedule] --> B[Lambda]
+    B --> C[Marketplace deals API]
+    C --> B
+    B --> D{Deal ID already<br/>in DynamoDB?}
+    D -- no --> E[Send WhatsApp alert<br/>via Twilio]
+    E --> F[Store new deals<br/>in DynamoDB]
+    D -- yes --> G[Skip]
+    F --> H{Table over<br/>100k records?}
+    H -- yes --> I[Delete oldest records]
+```
 
-| Variable         | Description                          |
-|------------------|--------------------------------------|
-| `TABLE_NAME`     | DynamoDB table name                  |
-| `ACCOUNT_SID`    | Twilio Account SID                   |
-| `AUTH_TOKEN`     | Twilio Auth Token                    |
-| `RECIEVER_NUMBER`| WhatsApp number to send messages to  |
-| `SENDER_NUMBER`  | Twilio WhatsApp number               |
+1. **Fetch.** CloudWatch Events triggers the Lambda, which calls the marketplace's deals API (the JSON endpoint behind the site) for the latest listings.
+2. **Dedupe.** Each deal ID is checked against DynamoDB, so you're only alerted about deals you haven't seen before.
+3. **Alert.** New deals go out in a single WhatsApp message that lists their names.
+4. **Persist.** New deals are batch-written to DynamoDB with the date they were seen.
+5. **Self-clean.** Once the table passes 100,000 records, the oldest are deleted, which keeps storage and scan costs flat.
+6. **Fail loudly.** If any step fails, the error is logged to CloudWatch and a WhatsApp alert goes out, so a broken run never goes unnoticed.
 
----
+## Challenges & how I solved them
 
-## 🛠️ Setup Instructions
+| Challenge | Solution |
+|---|---|
+| Rendering the site in a browser is slow and fragile | Called the JSON API the site itself uses, which is faster, cheaper and more stable than parsing HTML |
+| Avoiding repeat alerts for the same deal | Stored seen deal IDs in DynamoDB and checked each new deal against them |
+| Storage growing without limit | Automatic cleanup of the oldest records past 100k items |
+| No server to maintain | Fully serverless: Lambda plus a CloudWatch schedule, so it costs almost nothing at hourly runs |
+| Silent failures | Errors trigger a WhatsApp alert as well as CloudWatch logs |
 
-1. **Clone the repository**
-   ```bash
-   git clone https://github.com/adesemoyeraphael/aws-marketplace-deal-monitor.git
-   cd aws-marketplace-deal-monitor
-   
-2. **Install dependencies**
-   pip install -r requirements.txt
+## Sample alert
 
-3. **Deploy to AWS Lambda**
-   - Upload your function manually or using SAM/CDK
-   - Set required environment variables
-   - Schedule with CloudWatch Events (e.g., every hour)
+```
+2 new deal(s) on The Merchant Marketplace:
+- Deal A
+- Deal B
+```
 
-## 🔄 How It Works
-1. Lambda fetches current deals from the API
-2. Compares them with records in DynamoDB
-3. If new deals are found, a WhatsApp alert is sent via Twilio
-4. New deals are stored in DynamoDB
-5. If total records exceed 100,000, the oldest are deleted
+## Environment variables
+
+| Variable | Description |
+|---|---|
+| `TABLE_NAME` | DynamoDB table name (partition key `id`, sort key `name`) |
+| `ACCOUNT_SID` | Twilio Account SID |
+| `AUTH_TOKEN` | Twilio Auth Token |
+| `RECEIVER_NUMBER` | WhatsApp number to alert, e.g. `whatsapp:+234...` |
+| `SENDER_NUMBER` | Twilio WhatsApp sender, e.g. `whatsapp:+1...` |
+
+The AWS region is read from Lambda's built-in `AWS_REGION`.
+
+## Deploy
+
+```bash
+git clone https://github.com/AdesemoyeRaphael/aws-marketplace-deal-monitor.git
+cd aws-marketplace-deal-monitor
+pip install -r requirements.txt -t package/
+cp src/lambda_handler.py package/
+cd package && zip -r ../deployment.zip .
+```
+
+1. Create a DynamoDB table with partition key `id` (String) and sort key `name` (String).
+2. Create a Lambda function (Python 3.12), upload `deployment.zip`, and set the handler to `lambda_handler.lambda_handler`.
+3. Add the environment variables above, and give the Lambda role DynamoDB read/write and `DescribeTable` permissions.
+4. Add a CloudWatch Events (EventBridge) rule, e.g. `rate(1 hour)`, to trigger the function.
+
+## Project structure
+
+```
+src/
+└── lambda_handler.py   # fetch → dedupe → alert → store → cleanup
+requirements.txt
+```
